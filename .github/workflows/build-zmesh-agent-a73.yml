@@ -1,0 +1,138 @@
+name: Build zmesh-agent for Xiaomi BE7000 (aarch64 / OpenWrt main)
+
+# 用途：为小米 BE7000（Beam WRT / OpenWrt main，aarch64_cortex-a73，mac80211/ath11k/ath12k）
+# 编译 zmesh-agent 静态二进制（仅标准 OpenWrt 后端），产出可直接 scp 到 /usr/sbin/ 的 zmesh-agent。
+# 原理：下载 OpenWrt 官方 qualcommbe/ipq95xx SDK，用其中 aarch64-openwrt-linux-musl 工具链
+#       执行 zmesh-agent/Makefile.standalone 的 cross-aarch64 静态构建（去掉 -Werror 以兼容新 GCC）。
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+    paths:
+      - ".github/workflows/build-zmesh-agent-a73.yml"
+      - ".github/workflows/build-zmesh-agent-a73.yaml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-zmesh-agent-a73-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build zmesh-agent (static aarch64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      ZMESH_AGENT_REPO: https://github.com/fxfall/zmesh-agent.git
+      ZMESH_AGENT_REF: main
+      SDK_BASE: https://downloads.openwrt.org/snapshots/targets/qualcommbe/ipq95xx
+
+    steps:
+      - name: Checkout workflow repo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates curl xz-utils zstd file binutils make
+          df -h /
+
+      - name: Clone zmesh-agent (pinned branch main)
+        run: |
+          git clone --depth 1 --branch "${ZMESH_AGENT_REF}" "${ZMESH_AGENT_REPO}" zmesh-agent-src
+          echo "zmesh-agent commit: $(git -C zmesh-agent-src rev-parse --short HEAD)"
+          grep -E '^(PKG_VERSION|PKG_RELEASE):=' zmesh-agent-src/zmesh-agent/Makefile || true
+
+      - name: Download OpenWrt SDK (qualcommbe/ipq95xx, aarch64_cortex-a73)
+        run: |
+          set -euo pipefail
+          listing=/tmp/sdk-listing.html
+          ok=0
+          for i in 1 2 3 4 5; do
+            if curl -fsSL --retry 3 --retry-delay 2 "${SDK_BASE}/" -o "$listing" \
+               && grep -q 'openwrt-sdk-qualcommbe-ipq95xx' "$listing"; then
+              ok=1; break
+            fi
+            echo "SDK listing retry $i"; sleep 2
+          done
+          [ "$ok" = "1" ] || { echo "无法获取 SDK 列表: ${SDK_BASE}/"; exit 1; }
+          sdk_file=$(grep -oE 'openwrt-sdk-qualcommbe-ipq95xx[^"]+\.tar\.zst' "$listing" | sort -u | head -n1)
+          echo "SDK file: $sdk_file"
+          curl -fL --retry 5 --retry-delay 3 -o /tmp/sdk.tar.zst "${SDK_BASE}/${sdk_file}"
+          ls -lh /tmp/sdk.tar.zst
+          mkdir -p sdk
+          tar --zstd -xf /tmp/sdk.tar.zst -C sdk --strip-components=1
+          echo "--- SDK staging_dir ---"
+          find sdk/staging_dir -maxdepth 3 -type f -name '*gcc' | head
+
+      - name: Cross-compile zmesh-agent (static aarch64, OpenWrt backend only)
+        run: |
+          set -euo pipefail
+          GCC=$(find sdk/staging_dir -type f -name 'aarch64-openwrt-linux-musl-gcc' | head -n1)
+          if [ -z "$GCC" ]; then
+            echo "找不到 aarch64-openwrt-linux-musl-gcc"; find sdk/staging_dir -maxdepth 4 -type f | head -60; exit 1
+          fi
+          TC_BIN=$(dirname "$GCC")
+          PREFIX="$TC_BIN/$(basename "$GCC" | sed 's/gcc$//')"
+          echo "TC_BIN=$TC_BIN"
+          echo "PREFIX=$PREFIX"
+          export STAGING_DIR="$PWD/sdk/staging_dir/host"
+          export PATH="$TC_BIN:$PATH"
+          # SDK 的 GCC 版本可能比作者测试的新，去掉 -Werror 防止新告警中断编译（不改业务代码）
+          sed -i 's/-Werror//g' zmesh-agent-src/zmesh-agent/Makefile.standalone
+          make -C zmesh-agent-src/zmesh-agent -f Makefile.standalone \
+            CROSS_PREFIX="$PREFIX" STAGING_DIR="$STAGING_DIR" \
+            ZMESH_MOD_ZWRT=1 ZMESH_MOD_QWRT=0 \
+            BUILD_DIR="$PWD/agent-build" cross-aarch64 2>&1 | tee build-agent.log
+          echo "--- build outputs ---"
+          ls -lh agent-build/aarch64/
+
+      - name: Verify ELF (AArch64, static)
+        run: |
+          set -euo pipefail
+          for f in agent-build/aarch64/zmesh-agent agent-build/aarch64/zmesh-agent-nowsc; do
+            [ -s "$f" ] || { echo "missing $f"; exit 1; }
+            file "$f"
+            readelf -h "$f" | grep -E 'Class:|Machine:'
+            if readelf -l "$f" | grep -q 'INTERP'; then
+              echo "不是静态链接: $f"; exit 1
+            fi
+          done
+
+      - name: Assemble dist
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp agent-build/aarch64/zmesh-agent dist/
+          cp agent-build/aarch64/zmesh-agent-nowsc dist/
+          cp agent-build/aarch64/zmesh-agent.gz dist/
+          cp agent-build/aarch64/zmesh-agent-nowsc.gz dist/
+          cp zmesh-agent-src/zmesh-agent/files/zmesh-agent.init dist/
+          cp build-agent.log dist/
+          (cd dist && sha256sum zmesh-agent zmesh-agent-nowsc zmesh-agent.init > SHA256SUMS)
+          echo "--- dist ---"
+          ls -lh dist
+          cat dist/SHA256SUMS
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zmesh-agent-be7000-aarch64
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zmesh-agent-build-log
+          path: build-agent.log
+          if-no-files-found: ignore
+          retention-days: 7
